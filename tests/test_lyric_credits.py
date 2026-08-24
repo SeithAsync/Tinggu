@@ -29,3 +29,9 @@ def test_real_lyric_inside_span_survives_pattern():
 def test_vocal_span_helper():
     assert lyrics.vocal_span([]) == (None, None)
     assert lyrics.vocal_span([[14.2, 98.0], [115.0, 213.4]]) == (14.2, 213.4)
+
+
+def test_line_at_stops_claiming_after_max_gap():
+    lines = [[10.0, "末句"]]
+    assert lyrics.line_at(lines, 24.9) == "末句"
+    assert lyrics.line_at(lines, 25.1) is None

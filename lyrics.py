@@ -131,6 +131,17 @@ def vocal_span(segments):
     return float(segments[0][0]), float(segments[-1][1])
 
 
+def line_at(lines, t, max_gap=15.0):
+    """取最后一个起点不晚于 t 且距离不超过 max_gap 秒的歌词句。"""
+    hit = None
+    for start, text in lines:
+        if start <= t:
+            hit = text if t - start <= max_gap else None
+        else:
+            break
+    return hit
+
+
 def local_duration_s(audio_path, cache_dir):
     """先读缓存里的 duration，没有再让 librosa 读文件头。"""
     result_file = cache_dir / "analysis.json"

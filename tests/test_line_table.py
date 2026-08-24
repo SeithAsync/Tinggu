@@ -28,6 +28,9 @@ def test_line_windows_and_synthetic_audio(tmp_path, monkeypatch):
 
     assert [row["t"] for row in result["rows"]] == [0.0, 1.0, 3.0]
     assert result["rows"][0]["accompStems"] == 1
+    assert result["lineVersion"] == 2
+    assert result["rows"][0]["voiceEndT"] is not None
+    assert result["rows"][0]["gapS"] is not None
     assert (tmp_path / "lines.json").exists()
 
 

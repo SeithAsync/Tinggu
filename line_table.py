@@ -99,6 +99,8 @@ def build(data, lines, stems_dir, out_path):
     active = frame_rms[frame_rms > threshold]
     reference = float(np.median(active)) if len(active) else 0.0
     windows = line_windows(lines, (data.get("stemTimeline") or {}).get("vocals", []))
+    next_line_t = {float(line[0]): float(lines[index + 1][0])
+                   for index, line in enumerate(lines[:-1])}
 
     try:
         import parselmouth  # noqa: F401
@@ -110,6 +112,7 @@ def build(data, lines, stems_dir, out_path):
     rows = []
     skipped = len(lines) - len(windows)
     praat_warned = False
+    gap_warned = False
     for start, end, lyric in windows:
         segment = vocals[round(start * SR):round(end * SR)]
         line_rms = float(np.sqrt(np.mean(segment ** 2))) if len(segment) else 0.0
@@ -126,6 +129,18 @@ def build(data, lines, stems_dir, out_path):
             if not praat_warned:
                 print(f"声线三项计算跳过：{type(error).__name__}", file=sys.stderr)
                 praat_warned = True
+        try:
+            first_frame = int(np.floor(start * SR / HOP))
+            final_frame = int(np.ceil(end * SR / HOP))
+            window_rms = frame_rms[first_frame:final_frame]
+            active_frames = np.flatnonzero(window_rms > threshold)
+            voice_end = (round(float((first_frame + active_frames[-1]) * HOP / SR), 2)
+                         if len(active_frames) else None)
+        except Exception as error:
+            voice_end = None
+            if not gap_warned:
+                print(f"气口：计算失败（{type(error).__name__}）", file=sys.stderr)
+                gap_warned = True
         rows.append({
             "t": round(start, 1), "text": lyric, "rmsDb": round(rms_db, 1),
             "airRatio": ratios["airRatio"], "breathRatio": ratios["breathRatio"],
@@ -134,9 +149,12 @@ def build(data, lines, stems_dir, out_path):
             "jitterPct": jitter, "shimmerPct": shimmer, "hnrDb": hnr,
             "accompStems": _active_accompaniment(data, (start + end) / 2),
             "motion": _motion_at(data, start),
+            "voiceEndT": voice_end,
+            "gapS": (round(next_line_t[start] - voice_end, 2)
+                     if voice_end is not None and start in next_line_t else None),
         })
 
-    result = {"lineVersion": 1, "rows": rows, "skipped": skipped}
+    result = {"lineVersion": 2, "rows": rows, "skipped": skipped}
     out_path = pathlib.Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
