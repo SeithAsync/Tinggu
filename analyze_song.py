@@ -42,6 +42,18 @@ INSTRUMENT_GROUPS = {
     "口哨": ["Whistling", "Whistle"],
 }
 
+# 9.8：环境声候选（同一次 PANNs 推理顺带聚合，不加模型）；纯音乐报告里只当提示
+AMBIENT_GROUPS = {
+    "水声": ["Stream", "Water", "Rain", "Raindrop", "Rain on surface", "Trickle, dribble", "Pour", "Waterfall", "Gurgling", "Ocean", "Waves, surf"],
+    "风声": ["Wind", "Wind noise (microphone)", "Rustling leaves"],
+    "鸟声": ["Bird", "Bird vocalization, bird call, bird song", "Chirp, tweet"],
+    "雷声": ["Thunder", "Thunderstorm"],
+    "人群": ["Crowd", "Chatter", "Hubbub, speech noise, speech babble"],
+    "火声": ["Fire", "Crackle"],
+}
+AMBIENT_REPORT = 0.10
+AMBIENT_ON, AMBIENT_OFF = 0.15, 0.10
+
 
 def atomic_write_json(path, data):
     """写同目录临时文件再 os.replace，防写一半留半截 JSON（单进程 CLI，原子替换即够）。"""
@@ -151,6 +163,55 @@ def merge_short_segments(mask, min_frames):
         mask[start:end] = neighbor_value
 
 
+def group_sound_events(framewise, labels, groups, fps, duration, on, off,
+                       report_threshold=None):
+    """从一次 PANNs 帧结果聚合标签组；供乐器与环境声共用。"""
+    import numpy as np
+    label_indices = {label: index for index, label in enumerate(labels)}
+    missing_labels = []
+    results = {}
+    for group_name, group_labels in groups.items():
+        indices = []
+        for label in group_labels:
+            if label in label_indices:
+                indices.append(label_indices[label])
+            else:
+                missing_labels.append(label)
+        if not indices:
+            continue
+        curve = framewise[:, indices].max(axis=1)
+        smooth_frames = max(1, round(SED_SMOOTH_S * fps))
+        curve = np.convolve(curve, np.ones(smooth_frames) / smooth_frames, mode="same")
+        peak = float(curve.max()) if len(curve) else 0.0
+        if report_threshold is not None and peak < report_threshold:
+            continue
+        raw_segments = []
+        segment_start = None
+        for index, probability in enumerate(curve):
+            if segment_start is None and probability >= on:
+                segment_start = index / fps
+            elif segment_start is not None and probability < off:
+                segment_end = index / fps
+                if segment_end - segment_start >= SED_MIN_SEG_S:
+                    raw_segments.append([segment_start, segment_end])
+                segment_start = None
+        if segment_start is not None and duration - segment_start >= SED_MIN_SEG_S:
+            raw_segments.append([segment_start, duration])
+        merged = []
+        for start, end in raw_segments:
+            if merged and start - merged[-1][1] < SED_MERGE_GAP_S:
+                merged[-1][1] = end
+            else:
+                merged.append([start, end])
+        spans = [[round(start, 1), round(end, 1)] for start, end in merged]
+        if report_threshold is None:
+            if spans:
+                results[group_name] = spans
+        else:
+            results[group_name] = {"peak": round(peak, 2), "spans": spans}
+    return results, missing_labels
+
+
 def detect_instruments(audio_path):
     import librosa
     import numpy as np
@@ -167,44 +228,13 @@ def detect_instruments(audio_path):
         framewise_chunks.append(sed.inference(chunk[None, :])[0])
     framewise = np.concatenate(framewise_chunks, axis=0)
     fps = len(framewise) / duration
-    label_indices = {label: index for index, label in enumerate(labels)}
-    missing_labels = []
-    segments = {}
-    for group_name, group_labels in INSTRUMENT_GROUPS.items():
-        indices = []
-        for label in group_labels:
-            if label in label_indices:
-                indices.append(label_indices[label])
-            else:
-                missing_labels.append(label)
-        if not indices:
-            continue
-        curve = framewise[:, indices].max(axis=1)
-        smooth_frames = max(1, round(SED_SMOOTH_S * fps))
-        curve = np.convolve(curve, np.ones(smooth_frames) / smooth_frames, mode="same")
-        raw_segments = []
-        segment_start = None
-        for index, probability in enumerate(curve):
-            if segment_start is None and probability >= SED_ON:
-                segment_start = index / fps
-            elif segment_start is not None and probability < SED_OFF:
-                segment_end = index / fps
-                if segment_end - segment_start >= SED_MIN_SEG_S:
-                    raw_segments.append([segment_start, segment_end])
-                segment_start = None
-        if segment_start is not None:
-            segment_end = duration
-            if segment_end - segment_start >= SED_MIN_SEG_S:
-                raw_segments.append([segment_start, segment_end])
-        merged_segments = []
-        for start, end in raw_segments:
-            if merged_segments and start - merged_segments[-1][1] < SED_MERGE_GAP_S:
-                merged_segments[-1][1] = end
-            else:
-                merged_segments.append([start, end])
-        if merged_segments:
-            segments[group_name] = [[round(start, 1), round(end, 1)] for start, end in merged_segments]
-    return {"segments": segments, "meta": {"fps": fps, "missingLabels": missing_labels}}
+    segments, missing_labels = group_sound_events(
+        framewise, labels, INSTRUMENT_GROUPS, fps, duration, SED_ON, SED_OFF)
+    ambient, ambient_missing = group_sound_events(
+        framewise, labels, AMBIENT_GROUPS, fps, duration,
+        AMBIENT_ON, AMBIENT_OFF, AMBIENT_REPORT)
+    return {"segments": segments, "ambient": ambient,
+            "meta": {"fps": fps, "missingLabels": missing_labels + ambient_missing}}
 
 
 def analyze(audio_file, output_dir):
@@ -292,9 +322,11 @@ def analyze(audio_file, output_dir):
     try:
         instrument_result = detect_instruments(audio_file)
         instruments = instrument_result["segments"]
+        ambient = instrument_result["ambient"]
         instruments_meta = instrument_result["meta"]
     except Exception as error:
         instruments = {}
+        ambient = {}
         instruments_meta = {"error": str(error)}
     for name, instrument_segments in instruments.items():
         for start, end in instrument_segments:
@@ -337,6 +369,7 @@ def analyze(audio_file, output_dir):
     result = {
         "name": audio_file.stem, "duration": round(duration, 1), "bpm": round(tempo), "key": dominant_key,
         "segments": segments, "spectrogram": str(img_path), "instruments": instruments,
+        "ambient": ambient, "ambientVersion": 1,
         "instrumentsMeta": instruments_meta,
         "salience": salience, "salienceVersion": 1,
         "arrangement": {"percussiveEntry": percussive_entry, "bands": band_results,

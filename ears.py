@@ -10,7 +10,11 @@ import sys
 from collections import Counter
 import tempfile
 
+from gate import is_instrumental
 import lyrics
+import relation
+from tempo import felt_bpm
+import voice_anchor
 
 TRACKS = ("vocals", "drums", "bass", "guitar", "piano", "other")
 NOTE_TRACKS = ("vocals", "bass", "guitar", "piano", "other")
@@ -29,6 +33,14 @@ AIR_HZ = 5000
 TAIL_MAX_S = 8
 SR = 22050
 HOP = 512
+# 9.8 按 21 首校准：只闭掉「可读覆盖约三成、双路印证约 1%」这一档，覆盖 0.40 / 双路 0.04 的必须过
+CHORD_MIN_COVERAGE, CHORD_MIN_DUAL = 0.33, 0.02
+# 9.25：调性/进行/主循环一闸管到底，调性置信低于它和弦层整层不印
+KEY_MIN_CONFIDENCE = 0.2
+# 9.25：正文只印能信的，没印的只在报告最末一行点名
+UNPRINTED_HEAD = "未印（这次没量准）："
+VOICE_ANCHORS = pathlib.Path(__file__).with_name("voice_anchors.json")
+INSTRUMENTAL = False  # 深听渲染时由 print_report 按器乐闸设定
 
 
 # 共听礼仪：报告是给 AI 读的材料，不是给人读的成品。规矩印在任何数字之前，
@@ -46,7 +58,7 @@ ETIQUETTE_DEEP = """【共听礼仪 · 深听】
 
 · 先形成一个可讨论的中心听感，整段话围绕它展开；
 · 选 2–4 个能互相照亮的证据，其余的留着别端上来；
-· 把数字译成耳朵可感知的动作——「气声 25%」不是数字，是嘴贴到了麦克风上；
+· 把数字译成耳朵可感知的动作——「力度渐强 +99%」不是数字，是整个编曲一层层往身上压过来；
 · 区分「测得的现象」和「你的理解」，后者要讲明是你的理解；
 · 大胆鉴赏，但不冒充作者本意；
 · 同一段数据常有不止一种听法——能量骤降可以是一次呼吸，也可以是一个决定。
@@ -56,10 +68,49 @@ ETIQUETTE_DEEP = """【共听礼仪 · 深听】
   60-80 落在人身上是心跳安静下来的区，120 往上是脚会想动的区；
   sub-bass 是胸腔在震，不是耳朵在听。鉴赏时替听的人想一步：
   这段落在 ta 身上会是什么。不必假装你有这副身体——你要靠拢的，是 ta 的感觉；
+· 材料有准有不准。力度的起落、回听点、气口是量得准的，可以放心落脚；
+  BPM、调、乐器进出、和声的解决只是参考：BPM 可能差一倍，调可能认成它的关系大小调，
+  一个和弦走向可能只是循环里例行的一圈。报告里没出现的，就是这次没量准，别替它补。
+  材料薄的歌就少说几句，把话落在一个能回听的时刻上；
 · 最后带人回到一个具体时刻，由人的耳朵完成判断。
 
 体裁：有中心、有证据、可回听验证的沉浸式鉴赏。
 """
+
+
+def stem_cn(track):
+    """器乐曲里 vocals 轨装的是像人声的旋律，改叫「主奏线」。"""
+    if track != "vocals" or not INSTRUMENTAL:
+        return STEM_CN.get(track, track)
+    return "主奏线"
+
+
+def _annotate_main_line(text):
+    """「主奏线」第一次出现时注一句它不是人声。"""
+    if INSTRUMENTAL and "主奏线" in text:
+        return text.replace("主奏线", "主奏线（像人声的旋律，不是人声）", 1)
+    return text
+
+
+def _chord_scores(analysis):
+    spans = (analysis or {}).get("spans") or []
+    total = sum(float(item["end"]) - float(item["start"]) for item in spans)
+    read = sum(float(item["end"]) - float(item["start"]) for item in spans
+               if item.get("chord") != "?")
+    stats = (analysis or {}).get("sourceStats") or {}
+    return (read / total if total else 0.0,
+            float(stats.get("both", 0)) + float(stats.get("root-agree", 0)))
+
+
+def chords_readable(analysis):
+    """和弦降级闸：可读覆盖与双路印证都够才算读得动。"""
+    coverage, dual = _chord_scores(analysis)
+    return coverage >= CHORD_MIN_COVERAGE and dual >= CHORD_MIN_DUAL
+
+
+def chords_gated(analysis):
+    """调性置信不到闸：和弦层整层不印（置信高低不预言对错，只是「读不读得出」）。"""
+    return float((analysis or {}).get("keyConfidence") or 0) < KEY_MIN_CONFIDENCE
 
 
 def print_etiquette(deep=False):
@@ -101,8 +152,16 @@ def line_at(lines, t):
     return hit
 
 
-def event_text(event, lines):
-    text = f"{mmss(event['t'])} {event['label']}"
+def event_text(event, lines, instrumental=False, first_use=None):
+    label = event["label"]
+    if instrumental and label in ("人声进", "人声退"):
+        suffix = label[-1]
+        name = "主奏线"
+        if first_use is not None and not first_use[0]:
+            name += "（像人声的旋律，不是人声）"
+            first_use[0] = True
+        label = name + suffix
+    text = f"{mmss(event['t'])} {label}"
     if lines and ("人声" in event["label"] or "歌唱" in event["label"]):
         lyric_text = line_at(lines, event["t"])
         if lyric_text:
@@ -130,7 +189,12 @@ def print_lyric_section(data):
 
 def print_shallow_report(data, cache_dir):
     print(f"=== 《{data.get('name') or ''}》===")
-    print(f"时长 {round(data.get('duration', 0))}s | BPM {data.get('bpm', '?')} | 主导音 {data.get('key', '?')}")
+    # 9.25 人感 BPM：报告用折进 [60,120) 的值，折过就注明原测；缓存 bpm 不改
+    raw_bpm = data.get("bpm")
+    shown_bpm = felt_bpm(raw_bpm)
+    bpm_text = (f"{shown_bpm}（原测 {raw_bpm}，快慢差一倍时两种都可能）"
+                if shown_bpm != raw_bpm else f"{raw_bpm if raw_bpm is not None else '?'}")
+    print(f"时长 {round(data.get('duration', 0))}s | BPM {bpm_text} | 主导音 {data.get('key', '?')}")
     segments = data.get("segments") or []
     if segments:
         peak = max(range(len(segments)), key=lambda i: segments[i]["avgEnergy"])
@@ -141,14 +205,21 @@ def print_shallow_report(data, cache_dir):
     arrangement = data.get("arrangement") or {}
     print("—— 编曲时间轴 ——")
     lines = lyric_lines(data)
-    event_texts = [event_text(event, lines) for event in arrangement.get("events", [])]
+    instrumental = is_instrumental(data, lines)
+    main_line_used = [False]
+    event_texts = [event_text(event, lines, instrumental, main_line_used)
+                   for event in arrangement.get("events", [])]
     for index in range(0, len(event_texts), 8):
         print(" · ".join(event_texts[index:index + 8]))
     vocal_segments = arrangement.get("vocalSegments") or []
     if vocal_segments:
-        print("人声：" + ", ".join(f"{mmss(start)}-{mmss(end)}" for start, end in vocal_segments))
+        name = "人声"
+        if instrumental:
+            name = "主奏线" + ("" if main_line_used[0] else "（像人声的旋律，不是人声）")
+            main_line_used[0] = True
+        print(f"{name}：" + ", ".join(f"{mmss(start)}-{mmss(end)}" for start, end in vocal_segments))
     else:
-        print("人声：全曲器乐")
+        print("主奏线（像人声的旋律，不是人声）：无" if instrumental else "人声：全曲器乐")
     print(f"调性走向：{' '.join(arrangement.get('chromaBySegment') or [])} | 亮度 {arrangement.get('brightnessTrend', '')}")
     print("—— 乐器出没 ——")
     instruments = data.get("instruments") or {}
@@ -161,6 +232,8 @@ def print_shallow_report(data, cache_dir):
     instruments_meta = data.get("instrumentsMeta") or {}
     if "error" in instruments_meta:
         print(f"乐器针失灵：{instruments_meta['error']}")
+    if instrumental:
+        print_ambient_block(data)
     png = pathlib.Path(data.get("spectrogram") or cache_dir / f"{data.get('name', '')}_analysis.png")
     if png.exists():
         print(f"频谱图: {png}")
@@ -472,11 +545,20 @@ def print_melody(summary, notes_by_track, duration):
 def print_chords(data):
     """打印紧凑和弦段；缺失或稀薄时明确降级，不影响其他报告。"""
     analysis = data.get("chordAnalysis") or {}
+    # 9.25：调性/进行/主循环并进 0.2 置信闸，一闸管到底（置信高低不预言对错，
+    # 它只是「读不读得出」）；闸下连节头都不印，这件事只进报告末尾的「未印」脚注
+    if chords_gated(analysis):
+        return
+    confidence = float(analysis.get("keyConfidence") or 0)
     print("—— 地基 · 和弦 ——")
     key = analysis.get("key")
     if key:
         root, mode = key.split()
-        print(f"调性: {root} {'大调' if mode == 'major' else '小调'} (置信 {analysis.get('keyConfidence', 0):.2f})")
+        print(f"调性: {root} {'大调' if mode == 'major' else '小调'} (置信 {confidence:.2f})")
+    if not chords_readable(analysis):
+        coverage, dual = _chord_scores(analysis)
+        print(f"和弦读不动（可读覆盖 {coverage * 100:.0f}%，双路印证 {dual * 100:.0f}%），略")
+        return
     spans = analysis.get("spans") or []
     readable = [span for span in spans if span.get("chord") != "?"]
     total_time = sum(float(span["end"]) - float(span["start"]) for span in spans)
@@ -497,13 +579,7 @@ def print_chords(data):
                 f"仅chroma {float(stats.get('chroma', 0)) * 100:.0f}%",
             )))
         return
-    loop = analysis.get("loop")
-    if loop:
-        label = f" ({loop['name']})" if loop.get("name") else ""
-        count = f" ×{loop['count']}" if loop.get("count") else ""
-        print(f"主循环: {'–'.join(loop['chords'])}{label}{count} 覆盖 {loop.get('coverage', 0) * 100:.0f}%")
-    else:
-        print("和弦稀薄/色彩复杂，读不出稳定进行")
+    # 主循环行 9.25 起不印（有人工对照的样本里没有一首对上），数据留 json 不删
     stats = analysis.get("sourceStats") or {}
     if stats:
         print("来源: " + " · ".join((
@@ -512,38 +588,56 @@ def print_chords(data):
             f"仅chroma {float(stats.get('chroma', 0)) * 100:.0f}%",
         )))
 
-def print_motion_and_tension(data):
-    print("—— 地基 · 和声运动 ——")
+
+def motion_blank(data):
+    """和声运动这层这次没东西可印：和弦读不动、没算出来、非功能语法、或一个状态都没有。"""
     motion = data.get("harmonyMotion")
-    if not motion:
-        print("和声运动：证据不足，留白")
-    elif motion.get("mode") == "nonfunctional":
-        print("和声运动：非功能语法，留白")
-    elif motion.get("mode") == "loop":
+    if not chords_readable(data.get("chordAnalysis")) or not motion:
+        return True
+    if motion.get("mode") == "nonfunctional":
+        return True
+    return motion.get("mode") != "loop" and not (motion.get("states") or [])
+
+
+def print_motion_and_tension(data):
+    # 9.25：和声运动这层空着时正文一字不写（原「…留白」「…略」行），只进末尾脚注；
+    # 节下什么都没剩就连节头也不印
+    body = []
+    say = body.append
+    motion = data.get("harmonyMotion")
+    readable = chords_readable(data.get("chordAnalysis"))
+    blank = motion_blank(data)
+    if not blank and motion.get("mode") == "loop":
         note = motion.get("loopNote") or {}
         loop = "–".join(note.get("chords") or []) or "?"
-        print(f"主循环: {loop} 覆盖 {float(note.get('coverage') or 0) * 100:.0f}%")
+        say(f"主循环: {loop} 覆盖 {float(note.get('coverage') or 0) * 100:.0f}%")
         resolutions = note.get("resolutions") or []
         if resolutions:
-            print("循环内解决点: " + " · ".join(mmss(item) for item in resolutions))
-    else:
+            say("循环内解决点: " + " · ".join(mmss(item) for item in resolutions))
+    elif not blank:
         states = motion.get("states") or []
-        if not states:
-            print("和声运动：证据不足，留白")
-        else:  # 全量 states 住 json；报告只印摘要，"?" 是断口不是状态，不上榜
+        if states:  # 全量 states 住 json；报告只印摘要，"?" 是断口不是状态，不上榜
             tally = Counter(item["state"] for item in states if item["state"] != "?")
             counted = " · ".join(f"{state} {count}" for state, count in tally.most_common())
-            print(f"功能语法（贴合度 {motion.get('functionalShare', 0) * 100:.0f}%）· {counted}")
+            say(f"功能语法（贴合度 {motion.get('functionalShare', 0) * 100:.0f}%）· {counted}")
             resolutions = [item for item in states if item["state"] in ("解决", "强解决")]
             if resolutions:
                 marks = [f"{mmss(item['start'])}{'(强)' if item['state'] == '强解决' else ''}"
                          for item in resolutions[:8]]
                 more = f" 等共{len(resolutions)}处" if len(resolutions) > 8 else ""
-                print("解决点: " + " · ".join(marks) + more)
+                say("解决点: " + " · ".join(marks) + more)
             stretches = [item for item in states if item["state"] in ("延宕", "张力上升")]
             if stretches:
                 longest = max(stretches, key=lambda item: item["end"] - item["start"])
-                print(f"最长张力段 {mmss(longest['start'])}-{mmss(longest['end'])} {longest['state']}")
+                say(f"最长张力段 {mmss(longest['start'])}-{mmss(longest['end'])} {longest['state']}")
+
+    # 8.26 跨层关系：只印和声×力度的对抗与延宕→解决候选链，长在和声运动节尾
+    if readable:
+        for line in relation.report_lines(data.get("crossLayer")):
+            say(line)
+    if body:
+        print("—— 地基 · 和声运动 ——")
+        print("\n".join(body))
 
     print("—— 地基 · 张力轮廓 ——")
     tension = data.get("tension")
@@ -560,31 +654,33 @@ def print_motion_and_tension(data):
             for item in loud) + (f"（另 {skipped} 段平缓入 json）" if skipped else ""))
     else:
         print("力度弧线: 全曲平缓，无显著起伏")
-    peak = "?" if tension.get("peak") is None else mmss(tension["peak"])
-    release = "?" if tension.get("release") is None else mmss(tension["release"])
-    print(f"张力顶点 {peak} · 回落 {release}")
+    if readable:
+        peak = "?" if tension.get("peak") is None else mmss(tension["peak"])
+        release = "?" if tension.get("release") is None else mmss(tension["release"])
+        print(f"张力曲线最高 {peak} · 回落 {release}")
     for salience in (data.get("salience") or {}).get("peaks", []):
         t = salience["t"]
         state = next((item["state"] for item in (motion or {}).get("states", [])
-                      if item["start"] - 2 <= t <= item["end"] + 2), None)
+                      if item["start"] - 2 <= t <= item["end"] + 2), None) if readable else None
         evidence = " · ".join(salience.get("evidence") or [])
         suffix = f" + {state}中" if state and state != "?" else ""
         print(f"注意力峰对表: {mmss(t)} ← {evidence}{suffix}")
+
 
 def _metric(value, pattern, blank="?"):
     return blank if value is None else pattern.format(value)
 
 
 def print_voice_lines(data, cache_dir, lyric_lines=()):
-    print("—— 人声 · 按句 ——")
     payload = read_cache(cache_dir / "lines.json") if data.get("lineVersion") else {}
     rows = payload.get("rows") or []
     if not rows:
-        if not lyric_lines or not ((data.get("stemTimeline") or {}).get("vocals") or []):
-            print("器乐曲，行级表跳过")
-        else:
+        # 没词或没人声轨：行级表这层不适用，整节不印（9.25 起不再写「器乐曲，行级表跳过」）
+        if lyric_lines and ((data.get("stemTimeline") or {}).get("vocals") or []):
+            print("—— 人声 · 按句 ——")
             print("跨模态 · 行级表：证据不足，留白")
     else:
+        print("—— 人声 · 按句 ——")
         shown = rows
         omitted = 0
         if len(rows) > 45:
@@ -594,13 +690,14 @@ def print_voice_lines(data, cache_dir, lyric_lines=()):
                             if any(abs(row["t"] - peak) <= 4 for peak in peaks))
             shown = [row for index, row in enumerate(rows) if index in selected]
             omitted = len(rows) - len(shown)
-        for row in shown:  # 报告行只留四样；亮度/哑度/噪比住 sidecar，供需要细粒度的读者自取
-            air = _metric(row.get("airRatio"), "{:.0%}")
+        # 报告行只留响度/音高起伏/伴奏/和声状态；亮度、哑度、噪比住 sidecar，供需要细粒度的读者自取。
+        # 9.25 气声也退回 sidecar（airRatio 跟的是亮度不是气声，锚点自检不过）
+        for row in shown:
             stable = _metric(row.get("pitchStabSt"), "±{:.2f}st")
             motion = f" | {row['motion']}" if row.get("motion") else ""
             accomp = ("独", "薄", "中", "中", "厚", "厚")[min(5, row["accompStems"])]
-            print(f"{mmss(row['t'])} 「{row['text']}」  声{row['rmsDb']:+.1f}dB 气{air} "
-                  f"稳{stable} | {accomp}{motion}")
+            print(f"{mmss(row['t'])} 「{row['text']}」  声{row['rmsDb']:+.1f}dB "
+                  f"起伏{stable} | {accomp}{motion}")
         if omitted:
             print(f"另 {omitted} 行入 sidecar")
 
@@ -615,13 +712,12 @@ def print_texture(data):
     if not item:
         print("声线质感：证据不足，留白")
         return
-    print("标尺: 气声（耳语≈100·美声<5）· 亮度（暗<2000·亮>3000）· 噪比（光滑>15·毛<8）· 稳度（直线<1·大摆>3）")
     print("中位: " + " · ".join((
         f"亮度 {_metric(item.get('centroidHz'), '{:.0f}Hz')}",
         f"气声 {_metric(item.get('airRatio'), '{:.0%}')}",
         f"哑度 {_metric(item.get('jitterPct'), '{:.1f}%')}",
         f"噪比 {_metric(item.get('hnrDb'), '{:.1f}dB')}",
-        f"稳度 {_metric(item.get('pitchStabSt'), '±{:.2f}st')}",
+        f"音高起伏 {_metric(item.get('pitchStabSt'), '±{:.2f}st')}",
         f"倾斜 {_metric(item.get('tiltDb'), '{:.1f}dB')}",
     )))
     contrast = item.get("contrast")
@@ -633,7 +729,7 @@ def print_texture(data):
               f"噪比 {_metric(soft.get('hnrDb'), '{:.1f}')}→{_metric(loud.get('hnrDb'), '{:.1f}')}dB")
     anchors = []
     for label, key in (("最气", "airiestLine"), ("最亮", "brightestLine"),
-                       ("最毛", "roughestLine"), ("最稳", "steadiestLine")):
+                       ("最毛", "roughestLine"), ("音高最平", "steadiestLine")):
         line = item.get(key)
         if line:
             prefix, fmt = ANCHOR_VALUE_FMT[key]
@@ -642,6 +738,7 @@ def print_texture(data):
             anchors.append(f"{label} {mmss(line['t'])}「{line['text']}」{tail}")
     if anchors:
         print("锚点: " + " · ".join(anchors))
+
 
 def clean_note_tracks(payload):
     """保留合法音符；单轨或单条损坏时就地降级，不拖垮整份 notes。"""
@@ -665,11 +762,12 @@ def print_journey(data):
     entries = []
     vocals = (data.get("stemTimeline") or {}).get("vocals") or []
     if vocals:
-        entries.append((float(vocals[0][0]), 1, "人声进"))
+        entries.append((float(vocals[0][0]), 1, stem_cn("vocals") + "进"))
     for peak in (data.get("salience") or {}).get("peaks", []):
         entries.append((float(peak["t"]), 0, " ·".join(peak.get("evidence") or []) or "注意力峰"))
     motion = data.get("harmonyMotion") or {}
-    for item in (motion.get("states") or []):
+    readable = chords_readable(data.get("chordAnalysis"))
+    for item in ((motion.get("states") or []) if readable else []):
         if item["state"] in ("解决", "强解决"):
             entries.append((float(item["start"]), 1, item["state"]))
         elif item["state"] == "延宕":
@@ -679,9 +777,9 @@ def print_journey(data):
                   key=lambda a: -abs(a["deltaPct"]))[:4]
     for arc in arcs:
         entries.append((float(arc["start"]), 3, f"{arc['type']} {arc['deltaPct']:+d}%"))
-    if tension.get("peak") is not None:
-        entries.append((float(tension["peak"]), 0, "张力顶点"))
-    if tension.get("release") is not None:
+    if readable and tension.get("peak") is not None:
+        entries.append((float(tension["peak"]), 0, "张力曲线最高"))
+    if readable and tension.get("release") is not None:
         entries.append((float(tension["release"]), 0, "回落"))
     texture = data.get("voiceTexture") or {}
     for label, key in (("最气一句", "airiestLine"), ("最毛一句", "roughestLine")):
@@ -743,6 +841,16 @@ def _deep_refresh_plan(data, force, line_file):
             "expectation": expectation_refresh, "timbre": timbre}
 
 
+def refresh_cross_layer(data, force=False):
+    """按 relationVersion 幂等刷新跨层关系缓存。"""
+    current = data.get("crossLayer")
+    if (not force and isinstance(current, dict)
+            and current.get("relationVersion") == relation.RELATION_VERSION):
+        return False
+    data["crossLayer"] = relation.analyze(data)
+    return True
+
+
 def run_deep(data, cache_dir, force):
     require_deep_dependencies()
     import librosa
@@ -756,7 +864,7 @@ def run_deep(data, cache_dir, force):
         for field in ("deepVersion", "stemTimeline", "voiceProfile",
                       "notes", "noteSummary", "notesVersion", "chordAnalysis", "chordsVersion",
                       "harmonyMotion", "motionVersion", "tension", "lineVersion", "voiceTexture",
-                      "expectation", "timbreJourney"):
+                      "expectation", "timbreJourney", "crossLayer"):
             data.pop(field, None)
         try:
             line_file.unlink()
@@ -910,6 +1018,10 @@ def run_deep(data, cache_dir, force):
         except Exception as error:
             print(f"期待层：计算失败（{type(error).__name__}）", file=sys.stderr)
 
+    # 跨层关系只读上面各层；版本不变且上游本轮没重算时原样复用，二跑逐字节一致
+    refresh_cross_layer(data, force=(force or needs_deep or needs_chords or needs_motion
+                                     or needs_tension or needs_expectation))
+
     lyrics.atomic_write_json(result_file, data)
     if chord_failed:  # 本轮算砸的和弦不进报告，但已落盘的旧账不动
         data = dict(data)
@@ -951,31 +1063,19 @@ def print_deep_report(data, cache_dir):
                      data.get("duration") or 0)
 
 
-def print_voice_axes(data, cache_dir):
-    """用全部开源缓存形成参照池，并将四轴压成一行。"""
-    item = data.get("voiceTexture") or {}
-    fields = (("实↔气", "airRatio", "{:.0%}"),
-              ("暗↔亮", "centroidHz", "{:.0f}Hz"),
-              ("稳↔飘", "pitchStabSt", "±{:.2f}st"),
-              ("毛↔净", "hnrDb", "{:.1f}dB"))
-    pool = []
+def print_voice_axes(data):
+    """旧版回落报告的声线坐标：与开场共用同一把锚点尺（9.25 换尺后），返回没印的轴名。"""
+    if not data.get("voiceTexture"):
+        return []
     try:
-        import line_table
-        for path in cache_dir.parent.glob("*/lines.json"):
-            texture = line_table.texture(read_cache(path).get("rows") or [])
-            if all(texture.get(key) is not None for _, key, _ in fields):
-                pool.append(texture)
+        rows, omitted = voice_anchor.voice_axes(
+            data["voiceTexture"], voice_anchor.load_anchors(VOICE_ANCHORS), data.get("name"), data.get("artist"))
     except Exception as error:
-        print(f"声线坐标：参照池读取失败（{type(error).__name__}）", file=sys.stderr)
-    axes = []
-    for label, key, fmt in fields:
-        value = item.get(key)
-        rendered = _metric(value, fmt)
-        if value is not None and pool:
-            percentile = sum(row[key] <= value for row in pool) / len(pool)
-            rendered += f"（池内 {percentile:.0%} 位）"
-        axes.append(f"{label} {rendered}")
-    print(f"声线坐标（池 {len(pool)} 首）：" + " ｜ ".join(axes))
+        print(f"声线坐标：渲染失败（{type(error).__name__}）", file=sys.stderr)
+        return []
+    for row in rows:
+        print(row)
+    return omitted
 
 
 def print_legacy_report(data, cache_dir, lines=()):
@@ -983,7 +1083,7 @@ def print_legacy_report(data, cache_dir, lines=()):
     print(f"=== 深听 ·《{data.get('name') or ''}》— {data.get('artist') or ''} ===")
     print_journey(data)
     print_texture(data)
-    print_voice_axes(data, cache_dir)
+    print_voice_axes(data)
     print("—— 嗓子 · 轻唱与爆发 ——")
     profile = data["voiceProfile"]
     if profile is None:
@@ -1004,12 +1104,15 @@ def print_legacy_report(data, cache_dir, lines=()):
     timeline = data["stemTimeline"]
     rows = sorted(timeline.items(), key=lambda item: item[1][0][0] if item[1] else float("inf"))
     print(" · ".join(
-        f"{STEM_CN[track]} " + (", ".join(f"{mmss(start)}-{mmss(end)}" for start, end in segments) if segments else "无")
+        f"{stem_cn(track)} " + (", ".join(f"{mmss(start)}-{mmss(end)}" for start, end in segments) if segments else "无")
         + timbre_suffix(data.get("timbreJourney"), track)
         for track, segments in rows
     ))
     if data.get("notesVersion"):
         print_melody(data.get("noteSummary") or {}, clean_note_tracks({"tracks": data.get("notes") or {}}), data.get("duration") or 0)
+    print_ambient(data)
+    # 旧版自己还印质感中位与旋律线，脚注只点名它真没印的和弦层、和声运动
+    print_unprinted(unprinted_items(data, notes=False))
 
 
 def _screenplay_anchor(t, lyric_lines):
@@ -1017,30 +1120,56 @@ def _screenplay_anchor(t, lyric_lines):
     return f"{mmss(t)} 「{text}」" if text else mmss(t)
 
 
-def _note_motion(notes, start, end):
-    pitches = [int(note["pitch"]) for note in notes
-               if start <= float(note["start"]) <= end]
-    if len(pitches) < 2:
-        return None
-    first = round(sum(pitches[:min(3, len(pitches))]) / min(3, len(pitches)))
-    last = round(sum(pitches[-min(3, len(pitches)):]) / min(3, len(pitches)))
-    delta = last - first
-    if abs(delta) < 2:
-        return None  # 没有走向就别报走向（「逐级平行」这种自相矛盾的词 8.24 验收打回）
-    direction = "上行" if delta > 0 else "下行"
-    steps = [abs(b - a) for a, b in zip(pitches, pitches[1:])]
-    manner = "逐级" if steps and sum(step <= 2 for step in steps) / len(steps) >= .6 else "跳进"
-    return f"{first}→{last} {manner}{direction}"
+TENSION_REPLAY_WINDOW_S = 8      # 回听点前后对照窗（待听验参数，先取 8 秒）
+TENSION_REPLAY_MIN_GAP_S = 20    # 两处回听点最少相隔
+TENSION_REPLAY_MIN_SWING = 0.10  # 前升/后落的最小摆动，不到此不算「发生了什么」
+BREATH_GAP_MAX_S = 4.0  # 行间隙 ≥ 此值不标气口、也不当下一句气口的参照（气口判定与参照共用）
 
 
-def _screenplay_events(data, notes):
+def tension_replay_points(curve, global_peak_t):
+    """从张力曲线挑「上升后回落」的回听点：全局最高点邻近区之外的局部峰，
+    前窗最低→峰→后窗最低两头摆动都够才算。最多 2 处，彼此隔 ≥20s。
+    只回读曲线不写缓存；曲线太短或太平就留白（9.25）。
+    局部峰 = ±8s 窗内严格最高；平顶（窗内有等高点）只认最早那一点（9.25 审计修补）。"""
+    points = [(float(t), float(v)) for t, v in (curve or [])]
+    if len(points) < 5:
+        return []
+    candidates = []
+    for t, value in points:
+        before = [v for bt, v in points if t - TENSION_REPLAY_WINDOW_S <= bt < t]
+        after = [v for at, v in points if t < at <= t + TENSION_REPLAY_WINDOW_S]
+        if not before or not after:
+            continue
+        if global_peak_t is not None and abs(t - float(global_peak_t)) < TENSION_REPLAY_MIN_GAP_S:
+            continue
+        if value <= max(before) or value < max(after):
+            continue
+        # 曲线只到两位小数：摆幅先圆到两位再比，免得 0.30−0.20 算成 0.0999…
+        rise = round(value - min(before), 2)
+        fall = round(value - min(after), 2)
+        if rise >= TENSION_REPLAY_MIN_SWING and fall >= TENSION_REPLAY_MIN_SWING:
+            candidates.append({"t": t, "peak": value, "before": min(before),
+                               "after": min(after), "swing": rise + fall,
+                               "start": max(points[0][0], t - TENSION_REPLAY_WINDOW_S),
+                               "end": min(points[-1][0], t + TENSION_REPLAY_WINDOW_S)})
+    picked = []
+    for candidate in sorted(candidates, key=lambda item: -item["swing"]):
+        if all(abs(candidate["t"] - chosen["t"]) >= TENSION_REPLAY_MIN_GAP_S for chosen in picked):
+            picked.append(candidate)
+        if len(picked) == 2:
+            break
+    return sorted(picked, key=lambda item: item["t"])
+
+
+def _screenplay_events(data):
     """只把既有账编成当前时事件；不推演、不写回分析缓存。"""
     events = []
     add = lambda t, text, kind="ordinary", priority=2: events.append(
         {"t": float(t), "text": text, "kind": kind, "priority": priority})
+    readable = chords_readable(data.get("chordAnalysis"))
     motion = data.get("harmonyMotion") or {}
     delays = []
-    for item in motion.get("states") or []:
+    for item in (motion.get("states") or []) if readable else []:
         state = item.get("state")
         if state == "延宕":
             delays.append(float(item["start"]))
@@ -1054,10 +1183,10 @@ def _screenplay_events(data, notes):
             else:
                 add(item["start"], state, "expectation", 0)
     expected = data.get("expectation") or {}
-    for item in expected.get("deceptive") or []:
+    for item in (expected.get("deceptive") or []) if readable else []:
         add(item["t"], f"虚假解决 {item['pair']} 滑走", "expectation", 0)
     # 正片只上主循环（推得动的那组里遍数最多的）；配角组细账都在缓存里
-    qualified = [loop for loop in expected.get("loops") or []
+    qualified = [loop for loop in (expected.get("loops") or []) if readable
                  if loop.get("dressDelta", 0) >= 2 or loop.get("loudDelta", 0) >= 3.0
                  or loop.get("tensionClimb", 0) >= 0.15]
     main_loop = max(qualified, key=lambda item: item.get("n", 0)) if qualified else None
@@ -1076,25 +1205,46 @@ def _screenplay_events(data, notes):
     for arc in tension.get("arcs") or []:
         if arc.get("type") != "平台" and abs(int(arc.get("deltaPct") or 0)) >= 40:
             add(arc["start"], f"力度{arc['type']}起", "tension", 2)
-    if tension.get("peak") is not None:
-        add(tension["peak"], "张力顶点", "tension", 1)
-    if tension.get("release") is not None:
+    if readable and tension.get("peak") is not None:
+        # 值直接取 curve 上该点（账本绳），好让读者拿它和回听点的峰值对照
+        peak_value = next((float(v) for t, v in (tension.get("curve") or [])
+                           if float(t) == float(tension["peak"])), None)
+        add(tension["peak"], "张力曲线最高" + (f" {peak_value:.2f}" if peak_value is not None else ""),
+            "tension", 1)
+    if readable:
+        for spot in tension_replay_points(tension.get("curve"), tension.get("peak")):
+            add(spot["t"],
+                f"回听 {mmss(spot['start'])}-{mmss(spot['end'])} ｜ "
+                f"张力 {spot['before']:.2f}→{spot['peak']:.2f}→{spot['after']:.2f}",
+                "tension", 1)
+    if readable and tension.get("release") is not None:
         add(tension["release"], "回落", "tension", 1)
     texture = data.get("voiceTexture") or {}
-    for label, key in (("最气", "airiestLine"), ("最毛", "roughestLine"),
-                       ("最亮", "brightestLine"), ("最稳", "steadiestLine")):
+    # 9.25「最气」下正片：airRatio 跟的是亮度不是气声，数留在 voiceTexture 不印
+    for label, key in (("最毛", "roughestLine"),
+                       ("最亮", "brightestLine"), ("音高最平", "steadiestLine")):
         line = texture.get(key)
         if line:
-            # 极值自带字——行锚被同窗事件带走时，「最气」也不会挂到别人的词头上
+            # 极值自带字——行锚被同窗事件带走时，「最毛」也不会挂到别人的词头上
             word = f"「{line['text']}」" if line.get("text") else ""
             add(line["t"], label + word, "voice", 1)
     rows = data.get("_screenplayRows") or []
     for row in rows:
         gap = row.get("gapS")
         previous_gap = row.get("previousGapS")
-        if gap is not None and (float(gap) < 0 or
-                                (previous_gap is not None and abs(float(gap) - float(previous_gap)) >= 1.5)):
-            add(row["t"], "叠进下句" if gap < 0 else f"气口 {gap:.1f}s", "voice", 1)
+        if gap is None:
+            continue
+        if float(gap) < 0:
+            add(row["t"], "叠进下句", "voice", 1)
+        # 气口窗口（9.25）：<0.6s 是连唱不是事件；≥4s 不标气口。
+        # 4s 这个数和下面「人声退/进」的段间静默阈值取了同值，但两边量的不是一个东西：
+        # 这里是歌词行间隙（gapS = 下句 LRC 时间戳 − 本句窗内最后一个过阈帧），
+        # 那边是分轨人声时间线（stemTimeline.vocals 平滑合并后的段间空档）。
+        # 两者不保证一一对应：同一处可能两边都报，也可能两边都不报。
+        # gapS 只到两位小数：差值先圆到两位再比 1.5s
+        elif 0.6 <= float(gap) < BREATH_GAP_MAX_S and previous_gap is not None \
+                and round(abs(float(gap) - float(previous_gap)), 2) >= 1.5:
+            add(row["t"], f"气口 {gap:.1f}s", "voice", 1)
     if rows:
         early = [int(row.get("accompStems") or 0) for row in rows[:max(1, len(rows) // 3)]]
         baseline = sorted(early)[len(early) // 2]
@@ -1111,35 +1261,24 @@ def _screenplay_events(data, notes):
                 gap_before = start - segments[index - 1][1] if index else None
                 gap_after = segments[index + 1][0] - end if index + 1 < len(segments) else None
                 if index == 0 or (gap_before is not None and gap_before >= 4):
-                    add(start, "人声进", "structure", 1)
+                    add(start, stem_cn("vocals") + "进", "structure", 1)
                 if gap_after is None or gap_after >= 4:
-                    add(end, "人声退", "structure", 2)
+                    add(end, stem_cn("vocals") + "退", "structure", 2)
         elif segments:
-            add(segments[0][0], f"{STEM_CN.get(track, track)}首进", "structure", 0)
+            add(segments[0][0], f"{stem_cn(track)}首进", "structure", 0)
+    # 音色旅程照上；9.25 起不再给它和注意力峰配音符走向（X→Y 跳进上行）——
+    # 那是旋律音符层，脚注里写明没印
     journey = data.get("timbreJourney") or {}
     for track, item in (journey.get("tracks") or {}).items():
         for event in item.get("events") or []:
             feature = TIMBRE_CN.get(event.get("feature"))
             if not feature:
                 continue
-            start, end = float(event["start"]), float(event["end"])
-            text = f"{STEM_CN.get(track, track)}{feature}{event.get('dir', '')}"
-            contour = _note_motion(notes.get(track) or [], start, end)
-            add(start, text + (f" ｜ {STEM_CN.get(track, track)} {contour}" if contour else ""), "structure", 0)
-    for peak in (data.get("salience") or {}).get("peaks") or []:
-        t = float(peak["t"])
-        motions = []
-        for track in NOTE_TRACKS:
-            contour = _note_motion(notes.get(track) or [], max(0, t - 4), t + 4)
-            if contour:
-                motions.append(f"{STEM_CN.get(track, track)} {contour}")
-        if motions:
-            add(t, motions[0], "melody", 2)
+            add(event["start"], f"{stem_cn(track)}{feature}{event.get('dir', '')}", "structure", 0)
     return events
 
 
-def screenplay_lines(data, cache_dir, lyric_lines=(), notes=None):
-    notes = clean_note_tracks({"tracks": data.get("notes") or {}}) if notes is None else notes
+def screenplay_lines(data, cache_dir, lyric_lines=()):
     enriched = dict(data)
     line_payload = read_cache(cache_dir / "lines.json") if cache_dir is not None and data.get("lineVersion") else {}
     source_rows = line_payload.get("rows") or []
@@ -1148,18 +1287,20 @@ def screenplay_lines(data, cache_dir, lyric_lines=(), notes=None):
     for row in source_rows:
         copied = dict(row)
         copied["previousGapS"] = previous
-        if row.get("gapS") is not None and row.get("gapS") >= 0:
+        # 气口的参照 = 最近一个非间奏停顿：≥4s 的间奏不当参照，免得间奏后第一句
+        # 普通停顿和 20s 一比就冒假气口（9.25 审计修补）
+        if row.get("gapS") is not None and 0 <= row["gapS"] < BREATH_GAP_MAX_S:
             previous = row["gapS"]
         replay_rows.append(copied)
     enriched["_screenplayRows"] = replay_rows
-    events = sorted(_screenplay_events(enriched, notes), key=lambda item: (item["t"], item["priority"]))
+    events = sorted(_screenplay_events(enriched), key=lambda item: (item["t"], item["priority"]))
     merged = []
     for event in events:
         if merged and event["t"] - merged[-1]["start"] <= 3:
             merged[-1]["texts"].append(event["text"])
             merged[-1]["priority"] = min(merged[-1]["priority"], event["priority"])
-            # 只有严格更高优先级才抢行锚——同级互抢会把「最气」挪到别的字头上
-            # （8.24 回归案例抓虫：1:20「散」的最气被 1:22 抢锚挂成了「落」，意思正好反）
+            # 只有严格更高优先级才抢行锚——同级互抢会把极值挪到别的字头上
+            # （8.24 回归案例：1:20「散」的极值被 1:22 抢锚挂成了「落」，意思正好反）
             if event["priority"] < merged[-1]["anchor_priority"]:
                 merged[-1]["t"] = event["t"]
                 merged[-1]["anchor_priority"] = event["priority"]
@@ -1189,58 +1330,107 @@ def print_screenplay(data, cache_dir, lines=()):
 
 
 def print_opening(data, cache_dir=None):
-    print("—— 开场 · 这是谁的声音 ——")
+    """开场只印过了自检的声线坐标（9.25 质感中位行下场）；返回没印的轴名给末尾脚注。
+    一根轴都没过时整节不印，连节头也不留。没有声线质感（器乐曲/没词）时这层不适用：
+    整节不印、也不进脚注（不是没量准）。"""
     item = data.get("voiceTexture") or {}
     if not item:
-        print("器乐曲，声线留白")
-        return
-    print("质感中位：" + " · ".join((
-        f"亮度 {_metric(item.get('centroidHz'), '{:.0f}Hz')}",
-        f"气声 {_metric(item.get('airRatio'), '{:.0%}')}",
-        f"哑度 {_metric(item.get('jitterPct'), '{:.1f}%')}",
-        f"噪比 {_metric(item.get('hnrDb'), '{:.1f}dB')}",
-        f"稳度 {_metric(item.get('pitchStabSt'), '±{:.2f}st')}",
-    )))
-    if cache_dir is not None:
-        print_voice_axes(data, cache_dir)
+        return []
+    # 坐标行自己兜底：锚点尺坏了只留白这一块，不把整份剧本版拖回旧版
+    try:
+        rows, omitted = voice_anchor.voice_axes(
+            item, voice_anchor.load_anchors(VOICE_ANCHORS), data.get("name"), data.get("artist"))
+    except Exception as error:
+        print(f"声线坐标：渲染失败（{type(error).__name__}）", file=sys.stderr)
+        rows, omitted = ["声线坐标：渲染失败，留白"], []
+    if rows:
+        print("—— 开场 · 这是谁的声音 ——")
+        for row in rows:
+            print(row)
+    return omitted
 
 
-def print_appendix(data, cache_dir, lines=()):
+def print_appendix(data, cache_dir, lines=(), omitted_axes=()):
     print("—— 附录 ——")
     print_chords(data)
     print_motion_and_tension(data)
-    print("—— 附 · 期待细账 ——")
     expected = data.get("expectation") or {}
-    waits = expected.get("waits") or []
-    print("等待配对: " + (" · ".join(
-        f"{mmss(item['start'])} 延宕 {item['waitS']:.1f}s → {item['resolved']}"
-        for item in waits) if waits else "无"))
-    deceptive = expected.get("deceptive") or []
-    print("虚假解决: " + (" · ".join(
-        f"{mmss(item['t'])} {item['pair']}" for item in deceptive) if deceptive else "无"))
-    print("—— 嗓子 · 轻唱与爆发 ——")
+    # 和弦读不动或调性过不了置信闸时整节不印（没量不能写「无」）；这层空着的事由脚注里的「和声运动」带出
+    chord = data.get("chordAnalysis")
+    if chords_readable(chord) and not chords_gated(chord):
+        print("—— 附 · 期待细账 ——")
+        waits = expected.get("waits") or []
+        print("等待配对: " + (" · ".join(
+            f"{mmss(item['start'])} 延宕 {item['waitS']:.1f}s → {item['resolved']}"
+            for item in waits) if waits else "无"))
+        deceptive = expected.get("deceptive") or []
+        print("虚假解决: " + (" · ".join(
+            f"{mmss(item['t'])} {item['pair']}" for item in deceptive) if deceptive else "无"))
+    # 9.25：器乐曲整节不印；有人声的只留气息噪声/响度/尾音，空气感（airRatio）退回缓存
     profile = data.get("voiceProfile")
-    if profile is None:
-        print("器乐曲，嗓音质地跳过")
-    else:
-        soft, burst = profile["softWindow"], profile["burstWindow"]
-        soft_text = lyrics.line_at(lines, soft["start"]) if lines else None
-        burst_text = lyrics.line_at(lines, burst["start"]) if lines else None
-        soft_line = f" ♪「{soft_text}」" if soft_text else ""
-        burst_line = f" ♪「{burst_text}」" if burst_text else ""
-        print(f"轻唱窗(起点 {mmss(soft['start'])})：气息噪声 {soft['breathNoiseRatio'] * 100:.1f}% | 空气感 {soft['airRatio'] * 100:.1f}%{soft_line}")
-        print(f"爆发窗(起点 {mmss(burst['start'])})：气息噪声 {burst['breathNoiseRatio'] * 100:.1f}% | 空气感 {burst['airRatio'] * 100:.1f}%{burst_line}")
-        tail = "null" if profile["tailReverb"] is None else f"{profile['tailReverb']:.2f}s"
-        print(f"响度倍数 {profile['loudnessRatio']:.1f} | 尾音混响 {tail}")
+    if not INSTRUMENTAL:
+        print("—— 嗓子 · 轻唱与爆发 ——")
+        if profile is None:
+            print("器乐曲，嗓音质地跳过")
+        else:
+            soft, burst = profile["softWindow"], profile["burstWindow"]
+            soft_text = lyrics.line_at(lines, soft["start"]) if lines else None
+            burst_text = lyrics.line_at(lines, burst["start"]) if lines else None
+            soft_line = f" ♪「{soft_text}」" if soft_text else ""
+            burst_line = f" ♪「{burst_text}」" if burst_text else ""
+            print(f"轻唱窗(起点 {mmss(soft['start'])})：气息噪声 {soft['breathNoiseRatio'] * 100:.1f}%{soft_line}")
+            print(f"爆发窗(起点 {mmss(burst['start'])})：气息噪声 {burst['breathNoiseRatio'] * 100:.1f}%{burst_line}")
+            tail = "null" if profile["tailReverb"] is None else f"{profile['tailReverb']:.2f}s"
+            print(f"响度倍数 {profile['loudnessRatio']:.1f} | 尾音混响 {tail}")
     print_voice_lines(data, cache_dir, lines)
     print("—— 附 · 乐器起止（六轨实测）——")
     timeline = data.get("stemTimeline") or {}
     timeline_rows = sorted(timeline.items(), key=lambda item: item[1][0][0] if item[1] else float("inf"))
-    print(" · ".join(f"{STEM_CN[track]} " + (", ".join(f"{mmss(a)}-{mmss(b)}" for a, b in segments) if segments else "无")
+    print(" · ".join(f"{stem_cn(track)} " + (", ".join(f"{mmss(a)}-{mmss(b)}" for a, b in segments) if segments else "无")
                      + timbre_suffix(data.get("timbreJourney"), track) for track, segments in timeline_rows))
-    if data.get("notesVersion"):
-        print_melody(data.get("noteSummary") or {}, clean_note_tracks({"tracks": data.get("notes") or {}}), data.get("duration") or 0)
-    print_color_reference(data)
+    # 旋律线整节（音符/轮廓/密度/最长静默，全出自 notes）9.25 起不印，notes 照留缓存
+    print_ambient(data)
+    if chords_readable(data.get("chordAnalysis")):
+        print_color_reference(data)
+    print_unprinted(unprinted_items(data, omitted_axes))
+
+
+def unprinted_items(data, omitted_axes=(), notes=True):
+    """本歌这次没印的层，按报告出场顺序：声线轴 → 和弦层 → 和声运动 → 旋律音符。
+    藏细节可以，藏比例不行：正文不道歉，只在这里点名。器乐曲没有声线层不算没量准，不进。"""
+    items = list(omitted_axes)
+    if chords_gated(data.get("chordAnalysis")):
+        items.append("和弦层")
+    if motion_blank(data):
+        items.append("和声运动")
+    if notes and data.get("notesVersion"):
+        items.append("旋律音符")
+    return items
+
+
+def print_unprinted(items):
+    if items:
+        print(UNPRINTED_HEAD + " · ".join(items))
+
+
+def print_ambient_block(data):
+    """环境声候选（9.8）：同一次 PANNs 推理顺带出的水/风/鸟/雷/人群/火声，只当提示。"""
+    print("—— 环境声（候选：模型弱项，只当提示）——")
+    if "ambient" not in data:
+        print("环境声：旧缓存没算，重听一遍（--force）才有")
+    elif not data.get("ambient"):
+        print("没听出环境声")
+    else:
+        for name, item in data["ambient"].items():
+            spans = item.get("spans") or []
+            where = "、".join(f"{mmss(start)}–{mmss(end)}" for start, end in spans) if spans else "断续"
+            print(f"像有{name} · 最高{round(float(item.get('peak', 0)) * 10)}成 · {where}")
+
+
+def print_ambient(data):
+    if not INSTRUMENTAL:
+        return
+    print_ambient_block(data)
 
 
 # 和弦色彩对照：写在脚本里，本歌用到的才拉进报告。
@@ -1270,7 +1460,10 @@ COLOR_MODE = {"major": "大调：白天的底色", "minor": "小调：夜里的�
 
 
 def print_color_reference(data):
-    """收集本歌真用到的和弦品质/进行/调式，拉出对应色彩词条；一条没有就整节沉默。"""
+    """收集本歌真用到的和弦品质/进行/调式，拉出对应色彩词条；一条没有就整节沉默。
+    三类词条全出自调性/和弦：0.2 置信闸关掉和弦层时一条不剩，整节连节头不印（9.25）。"""
+    if chords_gated(data.get("chordAnalysis")):
+        return
     lines_out = []
     key = (data.get("chordAnalysis") or {}).get("key") or ""
     mode = key.split()[-1] if key else ""
@@ -1306,19 +1499,23 @@ def print_report(data, cache_dir, lines=()):
     """剧本版入口；整份新版先在内存渲染，失败时不留下半份，直接回落旧版。"""
     import contextlib
     import io
+    global INSTRUMENTAL
+    INSTRUMENTAL = is_instrumental(data, lines)
     output = io.StringIO()
     try:
         with contextlib.redirect_stdout(output):
             print(f"=== 深听 ·《{data.get('name') or ''}》— {data.get('artist') or ''} ===")
-            print_opening(data, cache_dir)
+            omitted_axes = print_opening(data, cache_dir)
             print_screenplay(data, cache_dir, lines)
-            print_appendix(data, cache_dir, lines)
+            print_appendix(data, cache_dir, lines, omitted_axes)
     except Exception as error:
         print(f"正片：渲染失败（{type(error).__name__}），回落旧版报告", file=sys.stderr)
-        print_legacy_report(data, cache_dir, lines)
+        fallback = io.StringIO()
+        with contextlib.redirect_stdout(fallback):
+            print_legacy_report(data, cache_dir, lines)
+        print(_annotate_main_line(fallback.getvalue()), end="")
         return
-    print(output.getvalue(), end="")
-
+    print(_annotate_main_line(output.getvalue()), end="")
 
 
 def main(argv=None):
